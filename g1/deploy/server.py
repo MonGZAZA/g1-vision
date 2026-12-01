@@ -653,6 +653,12 @@ def make_handler(srv):
                 self._send(404, {"error": "not found"})
 
         def do_POST(self):
+            # Browser requests must originate from this local control UI.
+            hosts = {f"localhost:{self.server.server_port}", f"127.0.0.1:{self.server.server_port}"}
+            if self.headers.get("Host") not in hosts or self.headers.get("Origin") not in (
+                None, f"http://{self.headers.get('Host')}"
+            ):
+                return self._send(403, {"error": "local operator required"})
             n = int(self.headers.get("Content-Length") or 0)
             u = urlparse(self.path)
             if u.path == "/api/voice/upload":  # raw audio body; name + transcript in the query
@@ -710,7 +716,7 @@ def main():
     p.add_argument("--hands", default=HANDS, choices=["inspire", "dex3", "none"],
                    help="fitted hands (default: EXP05_HANDS, else dex3 = the robot now); must match EXP05_HANDS, "
                         "which picks the model the wai and gestures are solved on")
-    p.add_argument("--host", default="0.0.0.0", help="0.0.0.0 lets a remote machine open the monitor view")
+    p.add_argument("--host", default="127.0.0.1", choices=["127.0.0.1", "localhost"], help="loopback control listener; use SSH forwarding for remote access")
     p.add_argument("--audio-settings", default="", help="speaking speed + volume file (default cache/audio_settings.json; "
                                                      "tests use their own)")
     p.add_argument("--ai-url", default="http://127.0.0.1:8105", help="AI service (TTS, LLM, speech recognition)")
