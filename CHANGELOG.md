@@ -4,6 +4,13 @@ All notable changes, trained models, benchmarks, and hardware/network updates fo
 
 ---
 
+## 2026-12-04 — Live G1 vision and MID-360 fusion
+
+- Verified the front camera over Ethernet and installed the PC2 LiDAR relay. The laptop decoded roughly 10 scans per second with no malformed packets in the live checks. The Windows launcher now starts the G1 camera and LiDAR together with RF-DETR when its environment is available.
+- Added LiDAR denoising, one-to-one camera association, and support for partial body returns. Camera detections on screens stayed unverified in the reviewed scene. Off-camera LiDAR candidates require repeated observations and appear separately from confirmed tracks.
+- Added appearance-based ID continuity during LiDAR gaps. The live two-person check confirmed both people together and showed one track break. The follow-up regression kept both IDs during a simulated nine-second LiDAR gap. A live crossing after that fix remains unverified.
+- Added a laptop incident recorder for timestamped vision and sensor status, tracking events, and camera snapshots. It preserves the preceding evidence on a sustained feed outage. Motion-controller logs and live odometry were unavailable, so the cause of the fall remains unknown and motion compensation is still pending.
+
 ## [v2.0.0] — 2026-11-17 — Crowded Pose, Learned ML Gestures, 3D Pointing, `facing_state`, & LAN+LiDAR
 
 ### Added

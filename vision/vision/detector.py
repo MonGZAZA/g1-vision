@@ -57,7 +57,8 @@ _COCO_TO_MP = (
 
 
 class PersonDetector:
-    def __init__(self, model="full", max_people=35, gpu=True, min_conf=0.65, backend="auto"):
+    def __init__(self, model="full", max_people=35, gpu=True, min_conf=0.65, backend="auto", image_mode=False):
+        self.image_mode = image_mode
         self.rcnn = None
         self.rcnn_device = None
         self.landmarker, self.delegate = None, ""
@@ -106,7 +107,7 @@ class PersonDetector:
                 try:
                     opts = mpv.PoseLandmarkerOptions(
                         base_options=BaseOptions(model_asset_path=path, delegate=deleg),
-                        running_mode=mpv.RunningMode.VIDEO, num_poses=max_people,
+                        running_mode=mpv.RunningMode.IMAGE if image_mode else mpv.RunningMode.VIDEO, num_poses=max_people,
                         min_pose_detection_confidence=0.30, min_pose_presence_confidence=0.30,
                         min_tracking_confidence=0.30)  # fmt: skip
                     self.landmarker = mpv.PoseLandmarker.create_from_options(opts)
@@ -196,8 +197,8 @@ class PersonDetector:
         else:
             ts = max(self.t_last + 1, int(time.monotonic() * 1000))
             self.t_last = ts
-            res = self.landmarker.detect_for_video(
-                mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)), ts)
+            image = mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+            res = self.landmarker.detect(image) if self.image_mode else self.landmarker.detect_for_video(image, ts)
             for k, lms in enumerate(res.pose_landmarks):
                 px = np.array([[lm.x * w, lm.y * h] for lm in lms])
                 vis = np.array([min(lm.visibility, lm.presence) for lm in lms])
@@ -238,19 +239,22 @@ class PersonDetector:
         self.ms = 0.8 * self.ms + 0.2 * (time.perf_counter() - t0) * 1000 if self.ms else (time.perf_counter() - t0) * 1000
         return out
 
-    def _face(self, bgr, px, vis, ok):
+    def _face(self, bgr, px, vis, ok, head_box=None):
         """Face on the head crop (upscaled so YuNet sees ~100 px faces at any distance)."""
         h, w = bgr.shape[:2]
         head = [i for i in range(11) if vis[i] > 0.3]  # nose, eyes, ears, mouth
-        if not head:
+        if not head and head_box is None:
             return {"facing": False, "face_score": 0.0, "head_yaw_deg": None, "face_box": None,
                     "jaw_open": 0.0, "mar": 0.0, "mouth_openness": 0.0, "lip_pts": None}
-        c = px[head].mean(axis=0)
+        c = px[head].mean(axis=0) if head else np.zeros(2)
         span = np.ptp(px[head], axis=0).max() if len(head) > 1 else 0
         sh = np.linalg.norm(px[L_SH] - px[R_SH]) if ok[L_SH] and ok[R_SH] else 0
         half = max(span * 1.2, sh * 0.55, 10.0)
         x0, x1 = int(max(c[0] - half, 0)), int(min(c[0] + half, w))
         y0, y1 = int(max(c[1] - 1.25 * half, 0)), int(min(c[1] + 1.1 * half, h))
+        if head_box is not None:
+            x0, y0, x1, y1 = (int(v) for v in head_box)
+            x0, x1, y0, y1 = max(0, x0), min(w, x1), max(0, y0), min(h, y1)
         if x1 - x0 < 6 or y1 - y0 < 6:
             return {"facing": False, "face_score": 0.0, "head_yaw_deg": None, "face_box": None,
                     "jaw_open": 0.0, "mar": 0.0, "mouth_openness": 0.0, "lip_pts": None}
@@ -316,10 +320,6 @@ class PersonDetector:
         else:
             openness = max(0.0, (mar - 0.12) / 0.18)
 
-        return {"facing": bool(abs(yaw) < FACING_YAW_DEG), "face_score": round(float(f[14]), 3),
-                "head_yaw_deg": round(yaw, 1), "face_box": [round(v, 1) for v in fb],
-                "jaw_open": round(jaw_open, 3), "mar": round(mar, 3),
-                "mouth_openness": round(openness, 3), "lip_pts": lip_pts}
         return {"facing": bool(abs(yaw) < FACING_YAW_DEG), "face_score": round(float(f[14]), 3),
                 "head_yaw_deg": round(yaw, 1), "face_box": [round(v, 1) for v in fb],
                 "jaw_open": round(jaw_open, 3), "mar": round(mar, 3),

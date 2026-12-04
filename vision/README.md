@@ -9,6 +9,10 @@ Read [Camera on the real robot](#camera-on-the-real-robot) before trying it ther
 
 ## Run
 
+For the optional commercial RF-DETR crowded-person backend, see [RFDETR.md](RFDETR.md).
+
+Age/gender uses Apache-2.0 Intel Open Model Zoo weights. After installing dependencies, run `python tools/setup_commercial_age.py`. The default commercial profile excludes legacy R-CNN and never loads FairFace/MiVOLO ONNX files. See [model licenses and distribution exclusions](../MODEL_CARDS_AND_LICENSES.md). The age model's published validation covers adults 18–75; distant tiny faces are left unknown.
+
 ```bash
 cd ~/robotics-simulation/exp05 && ./run_sim.sh          # the exp05 stack first (robot sim + server :8100)
 cd vision && ./run_vision.sh                            # sensor sim (people, lidar, camera) + vision on :8107
@@ -21,6 +25,9 @@ PRESENCE=1 ./run_vision.sh # also tell the 2.2 listener "a customer is in front"
 Stop with Ctrl+C, or `kill -INT` the `bash ./run_vision.sh` process. Logs go to `exp05/logs/vision_<time>/`.
 Environment options are listed at the top of `run_vision.sh` (`CAMERA`, `CAMERA_MOUNT`, `HFOV`, `MODEL`, `CPU`,
 `SHOP`, `SCENARIO`).
+
+The validated default detector is MediaPipe. For a crowded real-camera experiment, install the `crowd` optional
+dependencies and pass `--pose-backend rcnn`; validate that backend on recorded entrance footage before deployment.
 
 Setup (once): `cd vision && ../../tools/uv sync` (after `source ~/robotics-simulation/env.sh`). Models, 44 MB in
 `models/`:
@@ -35,6 +42,16 @@ The GPU is optional. The pose model runs on the GPU delegate when available: ~25
 speak of.
 
 ## Interface (port 8107)
+
+Runtime health: `/status` reports detector/fusion errors and cumulative error counts,
+the last successful inference time, camera detection freshness, and whether each
+demographic model actually loaded. Age/gender remains enabled by default; the
+ONNX Runtime dependency is included in the base environment. Use
+`--no-demographics` only when explicitly choosing to disable it.
+
+Inference errors are retried on subsequent camera frames. If sensors stop, tracks
+expire and emit `person_left`; stale detection overlays are discarded. Webcam
+frames retain their negotiated aspect ratio rather than being stretched.
 
 | | |
 |---|---|
@@ -53,7 +70,7 @@ frame as `pointing.py` and `shop.json`):
 | `gap_m` | nearest lidar point of that person (for the arm-safety distance) |
 | `speed_mps`, `vx`, `vy`, `heading_deg` | walking speed and direction (Kalman filter on the lidar track) |
 | `radial_mps`, `approaching`, `moving` | radial speed (negative = coming closer); `approaching` = radial < −0.25 m/s; `moving` = speed > 0.3 m/s |
-| `facing` | `true` / `false` while the camera sees the person (a frontal face, head turned < 40°); `null` = cannot tell (outside the camera view, too close for the camera) |
+| `facing` | `true` / `false` while the camera sees the person (a frontal face, estimated head yaw < 20°); `null` = cannot tell (outside the camera view, too close for the camera) |
 | `head_yaw_deg`, `body_yaw_deg`, `face_score` | head turn from the face, body turn from the 3D pose (front/back unreliable), face detector score |
 | `source` | `lidar+camera`, `lidar` (outside the camera or not detected this frame), `camera` (no lidar match) |
 | `confirmed` | seen by the camera at least once, or walked > 0.6 m (a person, not a pole or a shelf) |
@@ -70,9 +87,10 @@ Events (each has `seq`, `type`, `time`, and `id` + `person` = the fields above, 
 | `person_new` | a track is confirmed |
 | `person_facing` / `person_not_facing` | starts / stops facing the robot, within 3.5 m |
 | `person_near` / `person_far` | enters 2.0 m / leaves 2.3 m |
+| `person_engaged` | within 2.0 m, facing continuously for 0.5 s, and approaching faster than 0.2 m/s or dwelling |
 | `person_dwell` | in the near zone and slower than 0.3 m/s for 2 s (once per visit) |
 | `person_left` | the track is lost (> 1.2 s unseen) |
-| `too_close` (`sectors`) / `clear` | anyone within 1.0 m of the robot / nobody within 1.2 m for 1 s |
+| `too_close` (`sectors`) / `clear` | any supported raw LiDAR obstacle return within 1.0 m / none within 1.2 m for 2 s |
 
 Example for the state machine (other module):
 
@@ -82,7 +100,7 @@ while True:
     r = requests.get(f"http://127.0.0.1:8107/events?after={seq}&wait=10").json()
     for e in r["events"]:
         seq = e["seq"]
-        if e["type"] == "person_near" and e["person"]["facing"]:
+        if e["type"] == "person_engaged":
             requests.post("http://127.0.0.1:8100/api/intro", json={"lang": "th"})
 ```
 

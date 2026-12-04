@@ -10,13 +10,13 @@ The G1 vision system delivers real-time multimodal perception:
 * **High-Framerate Streaming**: Smooth ~30 FPS live video streaming from the robot's front eye-level camera.
 * **Aspect Ratio Preservation**: Displays and processes frames in their native camera aspect ratio without stretching or squishing.
 * **Calibrated Distance Estimation**: Precise distance measurement calibrated against ground-truth targets (1.0 m, 2.0 m, and 3.0 m for a 165 cm person).
-* **Robust Multi-Person Tracking**: Kalman filter-based tracking with greedy 1-to-1 association and Non-Maximum Suppression (NMS) to eliminate duplicate detections in crowded environments.
+* **Multi-Person Tracking**: Kalman filtering and global one-to-one association, with camera appearance cues to help preserve IDs during LiDAR gaps.
 * **Speech / Talking Detection**: MediaPipe blendshape-driven jaw motion tracking with distance filtering and speech dynamic thresholds.
-* **Gesture Recognition & Pointing Vector**:
-  * **Pointing**: Arm extension detection, 2D pointing ray in image space, and 3D pointing vector $(X, Y, Z)$ with yaw and pitch angles in the robot frame.
+* **Gesture Recognition**:
+  * **Pointing**: Arm extension detection with a gesture label and event.
   * **Waving**: Body-scaled oscillatory wrist movement detection with bent-elbow constraint.
   * **Disambiguation**: Anti-confusion state machine preventing pointing motions from triggering false waves.
-* **Demographics**: FairFace gender classification and MiVOLO age estimation per tracked individual.
+* **Demographics**: Optional age and gender estimates from the Intel Open Model Zoo retail model. See the [model and license inventory](MODEL_CARDS_AND_LICENSES.md).
 * **Web Interface & REST API**: Live web dashboard, top-down radar display, and long-polling event bus on port `8107`.
 
 ---
@@ -91,7 +91,7 @@ Once running, navigate to:
 | `http://localhost:8107/top.jpg` | `GET` | Top-down 2D radar view of the robot and surrounding people/clusters. |
 | `http://localhost:8107/people?all=1` | `GET` | JSON snapshot of all active tracks, positions, velocities, gestures, talking states, and demographics. |
 | `http://localhost:8107/status` | `GET` | JSON diagnostic report (camera FPS, detector latency, errors). |
-| `http://localhost:8107/events?after=0&wait=10` | `GET` | Long-polling HTTP event stream (`person_new`, `person_near`, `person_dwell`, `person_talking`, `person_gesture`, `person_left`). |
+| `http://localhost:8107/events?after=0&wait=10` | `GET` | Long-polling HTTP event stream (`person_new`, `person_near`, `person_engaged`, `person_dwell`, `person_talking`, `person_wave`, `person_point`, `person_left`, safety events). |
 
 ---
 
@@ -122,7 +122,7 @@ Once running, navigate to:
 * **Distance Noise Suppression**: Facial landmarking is automatically bypassed for faces smaller than 48 px or farther than 2.2 m, completely eliminating distance-induced pixel jitter false alarms.
 * **Speech Dynamics Criteria**: In `tracker.py`, talking requires active syllable movement (`max_v >= 0.16`, `range_v >= 0.10`, `vel >= 0.15`, `reversals >= 1`). Hold duration is tuned to 0.5 s to eliminate syllable flickering without lingering.
 
-### 5. Pointing vs. Waving Disambiguation & 3D Pointing Vector
+### 5. Pointing vs. Waving Disambiguation
 * **Anti-Confusion State Machine**:
   * Moving an arm into a pointing pose previously triggered waving due to transient wrist displacement.
   * Pointing is now checked first and takes priority. When pointing or extending the arm, the waving wrist history is immediately purged.
@@ -130,10 +130,6 @@ Once running, navigate to:
 * **Posture Requirements**:
   * **Pointing**: Arm extended (elbow angle $\ge 115^\circ$, reach $\ge 0.55$, torso angle $\ge 22^\circ$).
   * **Waving**: Forearm bent (elbow angle $< 140^\circ$), wrist raised near or above shoulder height, and cyclic oscillation ($\ge 2$ reversals: left-right-left).
-* **3D Pointing Vector Calculation**:
-  * Computes normalized 3D ray $(X_{fwd}, Y_{left}, Z_{up})$ in the Robot Frame.
-  * Calculates `pointing_yaw_deg` and `pointing_pitch_deg`.
-  * Visualized with an arrowed line on the 2D camera feed and a 3D ray on the top-down radar view.
 
 ### 6. Crowded Scene & Multi-Person Tracking Stability
 * **Non-Maximum Suppression (NMS)**: Added `_box_iou()` filtering in `detector.py` (IoU threshold $0.55$) to eliminate duplicate detections of the same person.
@@ -141,14 +137,20 @@ Once running, navigate to:
 * **Track Retention**: Relaxed association gating (`max_d = 1.2 m`, `maha < 20.0`) and raised lost-track timeout to 1.5 s to maintain track persistence through occlusion and rapid movement.
 
 ### 7. Fine-Tuned Crowded Pose & ML Gesture Upgrade (Commercially Permissive)
-* **Crowded Human & Pose Detector (`Crowd-KeypointRCNN`, BSD-3-Clause)**:
-  * Replaced single-stage MediaPipe BlazePose as the primary detector with TorchVision `KeypointRCNN_ResNet50_FPN` (`BSD-3-Clause`), fine-tuned on **794 crowded COCO 2017 images** ($\ge 3$ people/frame; 652 train / 142 held-out crowded val, **CC BY 4.0**) with occlusion and lighting augmentations.
+* **Optional crowded human & pose detector (`Crowd-KeypointRCNN`, BSD-3-Clause)**:
+  * The validated default remains MediaPipe. TorchVision `KeypointRCNN_ResNet50_FPN` is an opt-in backend for crowded real-camera trials (`--pose-backend rcnn`) and must be evaluated on the deployment camera before use.
+  * It was fine-tuned on **794 crowded COCO 2017 images** ($\ge 3$ people/frame; 652 train / 142 held-out crowded val, **CC BY 4.0**) with occlusion and lighting augmentations.
   * **Validation Improvement**: Crowded val F1 jumped from **0.5640 $\rightarrow$ 0.6605** (+9.65 F1, false positives reduced by **35.7%** at ~95% recall). On dense 12-person test frames, detects 12/12+ foreground/midground people vs. 2/12 with MediaPipe.
-  * Saved FP16 fine-tuned head weights to `vision/models/crowd_keypointrcnn_heads.pt` (71.38 MB). Use `--pose-backend mediapipe` if you want the CPU MediaPipe fallback.
+  * Saved FP16 fine-tuned head weights to `vision/models/crowd_keypointrcnn_heads.pt` (71.38 MB).
 * **Temporal ML Gesture & Learned 3D Pointing Direction (`GestureNet` + `PointingDirNet`, MIT)**:
-  * **`GestureNet`** (`vision/models/gesture_mlp.npz`, 32.5 KB): 30-feature scale- & FPS-invariant temporal MLP trained on **36,000 train / 6,000 val** 3D$\rightarrow$2D kinematic sequences (`still`, `point`, `wave`), achieving **100.0% validation accuracy**, with EMA smoothing and hysteresis (`enter >= 0.55`, `exit < 0.38`).
-  * **`PointingDirNet`** (`vision/models/pointing_dir_mlp.npz`, 34.1 KB): 18-feature 3D unit-vector regressor trained on **30,000 train / 5,000 val** 3D pointing poses with cosine-similarity loss, achieving **6.79° median / 9.24° mean 3D angular error** in the Robot Frame (`X` forward, `Y` left, `Z` up).
-* **Granular `facing_state`**: Added semantic facing+motion classification (`walking_facing`, `walking_past_facing`, `standing_facing`, `walking_approaching`, `walking_away`, `walking_past`, `standing_away`, `lidar_approaching`, `lidar_moving`, `lidar_still`) to `/people`, video overlays, and the web table.
+  * **`GestureNet`** (`vision/models/gesture_mlp.npz`, 32.5 KB): 30-feature scale- & FPS-invariant temporal MLP trained on **36,000 train / 6,000 val** 3D$\rightarrow$2D kinematic sequences (`still`, `point`, `wave`, including `still_desk` hard negatives and cross-body pointing), achieving **99.97% validation accuracy**, with EMA smoothing and hysteresis (`enter >= 0.68`, `exit < 0.45`).
+  * **`PointingDirNet`** (`vision/models/pointing_dir_mlp.npz`, 34.1 KB): 18-feature 3D unit-vector regressor trained on **30,000 train / 5,000 val** 3D pointing poses with cosine-similarity loss, achieving **6.79° median / 9.19° mean 3D angular error** in the Robot Frame (`X` forward, `Y` left, `Z` up).
+* **Granular `facing_state` & Live Person Thumbnails**:
+  * Added semantic `facing_state` (`walking_facing`, `walking_past_facing`, `standing_facing`, `walking_approaching`, `walking_away`, `walking_past`, `standing_away`, `lidar_approaching`, `lidar_moving`, `lidar_still`) to `/people`, video overlays, and the web table.
+  * Added `/thumb/<id>.jpg` and the `photo` thumbnail column in the web table to visually match each track ID.
+* **Inference & Distance Stability**:
+  * Optimized `Crowd-KeypointRCNN-CUDA` (`min_size=400, max_size=560`, `rpn_post_nms_top_n_test=200`, `box_score_thresh=0.65`, `cudnn.benchmark=True`), reducing latency from `119.4 ms` to `55.4 ms/frame`.
+  * Stabilized camera-only distance estimation via multi-cue fusion (`torso` + `face` + `shoulders`), anisotropic Kalman measurement covariance, and a `0.14 m/s` stationary velocity deadband.
 * **Re-training Scripts**:
   * `python vision/training/prepare_and_train_crowd_pose.py`
   * `python vision/training/train_gesture.py`
@@ -161,18 +163,23 @@ Once running, navigate to:
 
 ```
 exp05/vision/
+├── run_robot_vision.ps1             # Windows LAN (192.168.123.222) + LiDAR (UDP 56301) launcher
+├── run_robot_vision.bat             # Batch wrapper for run_robot_vision.ps1
 ├── models/
 │   ├── crowd_keypointrcnn_heads.pt  # Fine-tuned Keypoint R-CNN heads (BSD-3-Clause)
-│   └── gesture_mlp.npz              # Trained temporal GestureNet weights (MIT)
+│   ├── gesture_mlp.npz              # Trained temporal GestureNet weights (MIT)
+│   └── pointing_dir_mlp.npz         # Trained 3D PointingDirNet weights (MIT)
+├── tests/
+│   └── test_core.py                 # Core unit tests
 ├── training/
 │   ├── prepare_and_train_crowd_pose.py
 │   └── train_gesture.py
 └── vision/
     ├── camera.py       # Camera grabber (HTTP Keep-Alive for Unitree & OpenCV device grabber)
     ├── detector.py     # Crowd-KeypointRCNN (CUDA/CPU) + MediaPipe fallback, YuNet, FaceLandmarker, NMS
-    ├── gesture_ml.py   # 30-feature temporal extractor, GestureNet inference, 3D pointing vector
-    ├── tracker.py      # Kalman filter, distance calibration, talking & ML gesture arbitration
-    ├── age_gender.py   # FairFace (CC BY 4.0) & optional MiVOLO demographic workers
-    ├── lidar.py        # 2D LiDAR driver and spatial clustering
-    └── service.py      # HTTP server, frame drawing, web dashboard, and REST API
+    ├── gesture_ml.py   # 30-feature temporal extractor, GestureNet & PointingDirNet inference
+    ├── tracker.py      # Anisotropic Kalman filter, distance calibration, talking & ML gesture arbitration
+    ├── age_gender.py   # Optional Intel Open Model Zoo demographic worker
+    ├── lidar.py        # 2D LiDAR driver (Livox MID-360 UDP 56301) and spatial clustering
+    └── service.py      # HTTP server, frame drawing, /thumb/<id>.jpg, web dashboard, and REST API
 ```

@@ -89,6 +89,7 @@ if (( ONLY_CHECK == 0 )); then
       https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx && mv "$f.part" "$f"
   fi
   ls vision/models
+  (cd vision && .venv/bin/python tools/setup_commercial_age.py)
 
   # -------------------------------------------------------------- 4. AI env
   if (( AI == 1 )); then

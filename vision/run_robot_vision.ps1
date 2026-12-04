@@ -2,9 +2,12 @@
 param(
     [string]$CameraUrl = "unitree:http://192.168.123.100:8000/capture",
     [string]$CameraMount = "level",
+    [string]$LidarMount = "default",
+    [string]$JointsUrl = "http://127.0.0.1:8100/api/status",
     [int]$LidarPort = 56301,
     [int]$Port = 8107,
-    [switch]$NoLidar
+    [switch]$NoLidar,
+    [switch]$LidarOnly
 )
 
 $ErrorActionPreference = "Continue"
@@ -19,8 +22,7 @@ if ($eth) {
 }
 $ip = Get-NetIPAddress -InterfaceAlias "Ethernet" -AddressFamily IPv4 -ErrorAction SilentlyContinue
 if (-not $ip -or $ip.IPAddress -ne "192.168.123.222") {
-    Write-Host "[net] Static IP 192.168.123.222/24 not found on Ethernet. Attempting setup (requires Admin if not set)..." -ForegroundColor Yellow
-    New-NetIPAddress -InterfaceAlias "Ethernet" -IPAddress "192.168.123.222" -PrefixLength 24 -ErrorAction SilentlyContinue | Out-Null
+    Write-Host "[net] Configure the robot-facing adapter to 192.168.123.222/24 before hardware testing. Network settings are unchanged." -ForegroundColor Yellow
 } else {
     Write-Host "[net] Ethernet IPv4: $($ip.IPAddress)/$($ip.PrefixLength) ($($ip.AddressState))" -ForegroundColor Green
 }
@@ -39,8 +41,7 @@ if (-not $NoLidar) {
     $fw = Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue
     if (-not $fw) {
         try {
-            New-NetFirewallRule -DisplayName $ruleName -Direction Inbound -Protocol UDP -LocalPort $LidarPort -Action Allow -ErrorAction Stop | Out-Null
-            Write-Host "[lidar] Added Windows Firewall Inbound Allow rule for UDP $LidarPort" -ForegroundColor Green
+            Write-Host "[lidar] No named firewall rule found. Have the operator permit inbound UDP $LidarPort on the robot-facing interface if required." -ForegroundColor Yellow
         } catch {
             Write-Host "[lidar] Tip: If LiDAR packets on UDP $LidarPort are blocked, run PowerShell as Admin once to allow UDP $LidarPort." -ForegroundColor Yellow
         }
@@ -49,18 +50,33 @@ if (-not $NoLidar) {
     }
 }
 
+$visionPython = "python"
+$poseBackend = "mediapipe"
+if (Test-Path -LiteralPath ".venv-rfdetr\Scripts\python.exe") {
+    $visionPython = ".venv-rfdetr\Scripts\python.exe"
+    $poseBackend = "rfdetr"
+} elseif (Test-Path -LiteralPath ".venv\Scripts\python.exe") {
+    $visionPython = ".venv\Scripts\python.exe"
+}
 $argsList = @(
     "-m", "vision.service",
     "--camera", $CameraUrl,
     "--camera-mount", $CameraMount,
+    "--pose-backend", $poseBackend,
     "--hfov", "69",
     "--max-fps", "30",
     "--port", "$Port",
-    "--joints-url", "none"
+    "--joints-url", $JointsUrl
 )
+if ($LidarOnly) {
+    if ($NoLidar) { throw "LidarOnly and NoLidar cannot be combined" }
+    $argsList = @("-m", "vision.service", "--port", "$Port", "--joints-url", $JointsUrl)
+}
 if (-not $NoLidar) {
-    $argsList += @("--lidar-port", "$LidarPort")
+    $argsList += @("--lidar-port", "$LidarPort", "--lidar-mount", $LidarMount)
+    Write-Host "[lidar] Expects raw Livox SDK2 UDP packets relayed from PC2 to this laptop:$LidarPort. This launcher does not reconfigure the sensor or start the PC2 relay." -ForegroundColor Yellow
 }
 
 Write-Host "[vision] Starting on http://127.0.0.1:$Port/ ..." -ForegroundColor Cyan
-& python @argsList
+& $visionPython @argsList
+exit $LASTEXITCODE

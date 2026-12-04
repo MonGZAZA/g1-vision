@@ -13,7 +13,7 @@ The vision system provides real-time multimodal perception for the Unitree G1 ro
 * **Robust Multi-Person Tracking**: Kalman filter-based tracking with greedy 1-to-1 association and Non-Maximum Suppression (NMS) to eliminate duplicate detections in crowded environments.
 * **Speech / Talking Detection**: MediaPipe blendshape-driven jaw motion tracking with distance filtering and speech dynamic thresholds.
 * **Gesture Recognition & Pointing Vector**:
-  * **Pointing**: Arm extension detection, 2D pointing ray in image space, and 3D pointing vector $(X, Y, Z)$ with yaw and pitch angles in the robot frame.
+  * **Pointing**: Arm extension detection with a gesture label and event.
   * **Waving**: Body-scaled oscillatory wrist movement detection with bent-elbow constraint.
   * **Disambiguation**: Anti-confusion state machine preventing pointing motions from triggering false waves.
 * **Demographics**: FairFace gender classification and MiVOLO age estimation per tracked individual.
@@ -117,7 +117,7 @@ Once running, navigate to:
 * **Distance Noise Suppression**: Facial landmarking is automatically bypassed for faces smaller than 48 px or farther than 2.2 m, completely eliminating distance-induced pixel jitter false alarms.
 * **Speech Dynamics Criteria**: In `tracker.py`, talking requires active syllable movement (`max_v >= 0.16`, `range_v >= 0.10`, `vel >= 0.15`, `reversals >= 1`). Hold duration is tuned to 0.5 s to eliminate syllable flickering without lingering.
 
-### 5. Pointing vs. Waving Disambiguation & 3D Pointing Vector
+### 5. Pointing vs. Waving Disambiguation
 * **Anti-Confusion State Machine**:
   * Moving an arm into a pointing pose previously triggered waving due to transient wrist displacement.
   * Pointing is now checked first and takes priority. When pointing or extending the arm, the waving wrist history is immediately purged.
@@ -125,10 +125,6 @@ Once running, navigate to:
 * **Posture Requirements**:
   * **Pointing**: Arm extended (elbow angle $\ge 115^\circ$, reach $\ge 0.55$, torso angle $\ge 22^\circ$).
   * **Waving**: Forearm bent (elbow angle $< 140^\circ$), wrist raised near or above shoulder height, and cyclic oscillation ($\ge 2$ reversals: left-right-left).
-* **3D Pointing Vector Calculation**:
-  * Computes normalized 3D ray $(X_{fwd}, Y_{left}, Z_{up})$ in the Robot Frame.
-  * Calculates `pointing_yaw_deg` and `pointing_pitch_deg`.
-  * Visualized with an arrowed line on the 2D camera feed and a 3D ray on the top-down radar view.
 
 ### 6. Crowded Scene & Multi-Person Tracking Stability
 * **Non-Maximum Suppression (NMS)**: Added `_box_iou()` filtering in `detector.py` (IoU threshold $0.55$) to eliminate duplicate detections of the same person.

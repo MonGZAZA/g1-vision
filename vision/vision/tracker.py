@@ -16,17 +16,20 @@ import threading
 import time
 
 import numpy as np
+from scipy.optimize import linear_sum_assignment
 
-from .detector import ANKLE_Z, TORSO_M
-from .gesture_ml import GestureClassifier, estimate_pointing_vector_3d, extract_arm_features
+from .detector import ANKLE_Z, TORSO_M, _box_iou
+from .gesture_ml import GestureClassifier, extract_arm_features
 
 _GESTURE_CLF = GestureClassifier()
 
 NEAR_M, NEAR_EXIT_M = 2.0, 2.3  # person_near zone (+ hysteresis)
 ENGAGE_M = 3.5  # person_facing events only inside this range
 DWELL_S, STILL_MPS = 2.0, 0.3  # person_dwell: in the near zone and slower than STILL_MPS for DWELL_S
-CLOSE_M, CLEAR_M, CLEAR_S = 1.0, 1.2, 1.0  # too_close / clear (any lidar point, robot removed)
+CLOSE_M, CLEAR_M, CLEAR_S = 1.0, 1.2, 2.0  # immediate stop; 2 s clear hysteresis
 FACING_HOLD_S = 0.6  # facing stays true this long after the last frontal face (detector ~0.1-0.4 s/frame)
+FACING_ENGAGE_S = 0.5
+APPROACH_MPS = 0.2
 LIDAR_ONLY_M = 8.0  # lidar-only tracks are started within this range (unconfirmed until seen or moving)
 CONFIRM_MOVE_M = 0.6
 BEARING_TOL = 6.0  # deg: camera wedge vs lidar cluster bearing
@@ -124,6 +127,12 @@ class CameraModel:
             cal_r = calibrate_camera_distance(raw_r)
             q[:2] = q[:2] * (cal_r / max(raw_r, 1e-6))
             return q[:2], how
+        if det.get("bbox_height_px"):
+            # Rough adult-height fallback only when pose/face cues are absent.
+            # Useful to retain an occluded camera track, never for arm safety.
+            dist = np.clip(self.f * 1.70 / max(det["bbox_height_px"], 1), 0.3, 15.0)
+            q = self.p + dist * self.ray(*det["centre"])
+            return q[:2], "box_height_rough"
         return None, None
 
 
@@ -136,10 +145,18 @@ def match_clusters(dets, clusters, cam):
         b_hi, b_lo = cam.bearing(x0, v), cam.bearing(x1, v)  # image left = robot left = larger bearing
         b_c = cam.bearing(*det["centre"])
         pos_cam, how = cam.place(det)
+        out.append((None, (b_lo, b_c, b_hi), pos_cam, how))
+    return associate_lidar_clusters(dets, out, clusters, cam)
+
+
+def associate_lidar_clusters(dets, geometry, clusters, cam):
+    """Associate full people clusters and plausible partial returns one-to-one."""
+    out = list(geometry)
+    costs = np.full((len(dets), len(clusters)), 1e6)
+    for i, (det, (_, (b_lo, b_c, b_hi), pos_cam, how)) in enumerate(zip(dets, geometry)):
         r_cam = float(np.hypot(*pos_cam)) if pos_cam is not None else None
-        best, best_cost = None, math.inf
         for k, c in enumerate(clusters):
-            if c["size"] > 1.4 or c["bearing_lo"] is None:
+            if c["bearing_lo"] is None:
                 continue
             # tolerance: the image is ~0.1-0.2 s older than the lidar frame (a walker moves a few degrees)
             if not (b_lo - BEARING_TOL <= c["bearing"] <= b_hi + BEARING_TOL):
@@ -151,9 +168,23 @@ def match_clusters(dets, clusters, cam):
                 cost = err + 0.02 * abs(c["bearing"] - b_c)
             else:
                 cost = c["range"] + 0.02 * abs(c["bearing"] - b_c)
-            if cost < best_cost:
-                best, best_cost = k, cost
-        out.append((best, (b_lo, b_c, b_hi), pos_cam, how))
+            if not c["person_like"]:
+                # Sparse torso or leg returns can corroborate a large camera
+                # person even when they cannot establish a LiDAR-only person.
+                x0, y0, x1, y1 = det["box"]
+                if (c["static"] or c["n"] < 6 or not 0.06 <= c["size"] <= 0.60
+                        or c["z_top"] < 0.65 or y1 - y0 < cam.h * 0.24
+                        or r_cam is None or how == "box_height_rough"
+                        or err > max(0.55, 0.25 * r_cam)):
+                    continue
+                uv = cam.project([c["x"], c["y"], (c["z_low"] + c["z_top"]) / 2])
+                if uv is None or not (x0 - 5 <= uv[0] <= x1 + 5 and y0 <= uv[1] <= y1):
+                    continue
+                cost += 10.0  # Prefer a full LiDAR person where both are available.
+            costs[i, k] = cost
+    for i, k in zip(*linear_sum_assignment(costs)):
+        if costs[i, k] < 1e6:
+            out[i] = (int(k), *out[i][1:])
     return out
 
 
@@ -232,8 +263,18 @@ class Track:
         self.start = np.array(z, float)
         self.moved = 0.0
         self.camera_seen_t = None  # last camera detection
+        self.lidar_verified_t = None
+        self.appearance_verified_t = None
         self.camera_ever = False
+        self.image_box = None
+        self.image_box_t = None
+        self.visual_id = None
+        self.appearance_tracked = False
+        self.image_velocity = np.zeros(4)
         self.facing_t = None
+        self.facing_since = None
+        self.orientation_unknown = False
+        self.pose_seen_t = None
         self.head_yaw = self.body_yaw = None
         self.face_score = 0.0
         self.source = ""
@@ -256,15 +297,13 @@ class Track:
         self.r_probs = np.array([1.0, 0.0, 0.0], dtype=np.float32)
         self.gesture_sent = "still"
         self.pointing_arm = None
-        self.pointing_vector = None
-        self.pointing_yaw_deg = None
-        self.pointing_pitch_deg = None
-        self.pointing_ray_2d = None
         self.in_view = False
         self.near = False
         self.near_t = self.still_t = None
         self.dwell_sent = False
         self.facing_sent = False
+        self.engaged = False
+        self.engaged_sent = False
         self.confirmed_sent = False
 
     def predict(self, t, accel=1.5):
@@ -305,6 +344,8 @@ class Track:
         return self.hits >= 3 and (self.camera_ever or self.moved > CONFIRM_MOVE_M)
 
     def facing(self, now):
+        if self.orientation_unknown:
+            return None
         if self.camera_seen_t is None or now - self.camera_seen_t > FACING_HOLD_S:
             return None  # the camera does not see this person now
         return self.facing_t is not None and now - self.facing_t <= FACING_HOLD_S
@@ -469,35 +510,7 @@ class Track:
                 arm = "right" if float(self.r_probs[1]) >= float(self.l_probs[1]) else "left"
             else:
                 arm = "right" if r_point else "left"
-            sh_idx = 12 if arm == "right" else 11
-            elb_idx = 14 if arm == "right" else 13
-            wr_idx = 16 if arm == "right" else 15
-            finger_idx = 20 if arm == "right" else 19
-
-            tip_2d = px[finger_idx] if (len(vis) > finger_idx and vis[finger_idx] > 0.35) else px[wr_idx]
-            tip_idx = finger_idx if (len(vis) > finger_idx and vis[finger_idx] > 0.35) else wr_idx
-
-            sh_other_idx = 11 if arm == "right" else 12
-            hip_2d = r_hip_2d if arm == "right" else l_hip_2d
-            v_rob, u2d = estimate_pointing_vector_3d(
-                px[sh_idx], px[elb_idx], tip_2d, sh_w, world_lms=world_lms, elb_idx=elb_idx, wr_idx=tip_idx,
-                sh_other_2d=px[sh_other_idx], hip_2d=hip_2d, torso_h=torso_h,
-            )
-            if float(np.linalg.norm(u2d)) < 1e-3:
-                u2d = np.array([1.0, 0.0]) if arm == "right" else np.array([-1.0, 0.0])
-
-            ray_len = 180.0
-            ray_start = px[wr_idx].tolist()
-            ray_end = (px[wr_idx] + u2d * ray_len).tolist()
-            self.pointing_ray_2d = {"start": ray_start, "end": ray_end, "dir": [round(float(u2d[0]), 3), round(float(u2d[1]), 3)]}
-
-            yaw_deg = math.degrees(math.atan2(v_rob[1], v_rob[0]))
-            pitch_deg = math.degrees(math.atan2(v_rob[2], math.hypot(v_rob[0], v_rob[1])))
-
             self.pointing_arm = arm
-            self.pointing_vector = [round(float(v_rob[0]), 3), round(float(v_rob[1]), 3), round(float(v_rob[2]), 3)]
-            self.pointing_yaw_deg = round(yaw_deg, 1)
-            self.pointing_pitch_deg = round(pitch_deg, 1)
             self.gesture = "point"
             self.gesture_hold_t = now
             self.gesture_hold_type = "point"
@@ -508,20 +521,12 @@ class Track:
             self.gesture_hold_t = now
             self.gesture_hold_type = "wave"
             self.pointing_arm = None
-            self.pointing_vector = None
-            self.pointing_yaw_deg = None
-            self.pointing_pitch_deg = None
-            self.pointing_ray_2d = None
         elif self.gesture_hold_t is not None and (now - self.gesture_hold_t <= (0.45 if self.gesture_hold_type == "point" else 0.55)):
             self.gesture = self.gesture_hold_type
         else:
             self.gesture = "still"
             self.gesture_hold_type = None
             self.pointing_arm = None
-            self.pointing_vector = None
-            self.pointing_yaw_deg = None
-            self.pointing_pitch_deg = None
-            self.pointing_ray_2d = None
 
     def facing_state(self, now, speed, radial):
         """Granular semantic facing+motion state: walking_facing, walking_past_facing, standing_facing, walking_past, etc."""
@@ -559,7 +564,8 @@ class Track:
         r = math.hypot(x, y)
         radial = (x * vx + y * vy) / r if r > 1e-3 else 0.0
         cam_active = bool(self.camera_seen_t and now - self.camera_seen_t <= 0.8)
-        gest = self.gesture if cam_active else "still"
+        pose_active = self.pose_seen_t is not None and now-self.pose_seen_t <= .8
+        gest = self.gesture if cam_active and pose_active else "still"
         is_pt = (gest == "point")
         return {
             "id": self.id, "x": round(x, 3), "y": round(y, 3), "distance_m": round(r, 3),
@@ -574,15 +580,12 @@ class Track:
             "talking": bool(self.talking and cam_active and (r <= 2.2) and self.facing(now)),
             "gesture": gest,
             "pointing_arm": self.pointing_arm if is_pt else None,
-            "pointing_vector": self.pointing_vector if is_pt else None,
-            "pointing_yaw_deg": self.pointing_yaw_deg if is_pt else None,
-            "pointing_pitch_deg": self.pointing_pitch_deg if is_pt else None,
-            "pointing_ray_2d": self.pointing_ray_2d if is_pt else None,
             "head_yaw_deg": self.head_yaw, "body_yaw_deg": self.body_yaw,
             "gender": self.gender, "age": self.age,
             "face_score": self.face_score, "in_camera_view": self.in_view, "seen_by_camera": self.camera_ever,
             "source": self.source, "confirmed": self.confirmed,
             "near": self.near, "near_s": round(now - self.near_t, 2) if self.near_t else 0.0,
+            "engaged": self.engaged,
             "still_s": round(now - self.still_t, 2) if self.still_t else 0.0,
             "age_s": round(now - self.t_born, 2), "last_seen_s": round(now - self.t_seen, 2),
         }  # fmt: skip
@@ -624,15 +627,41 @@ class Tracker:
         self.events = events
         self.close = {"active": False, "since": None, "clear_t": None}
 
-    def step(self, now, meas, cam=None, lidar_active=False):
+    def step(self, now, meas, cam=None, lidar_active=False, require_camera=False):
         """meas: list of dicts {xy, sigma, source, det?, gap?}. Updates tracks, emits events."""
         accel = 1.5 if lidar_active else 0.55
         for tr in self.tracks:
             tr.predict(now, accel=accel)
-        pairs = []
+        # Globally optimal one-to-one association. Greedy matching can swap two IDs
+        # when people cross because accepting the cheapest first edge may force a
+        # much worse second edge.
+        costs = np.full((len(self.tracks), len(meas)), np.inf, dtype=float)
+        visible_image_ids = {m.get("det", {}).get("image_id") for m in meas
+                             if m.get("det", {}).get("image_id") is not None}
         for i, tr in enumerate(self.tracks):
             S = tr.P[:2, :2]
             for j, m in enumerate(meas):
+                if m.get("visual_only"):
+                    # Keep a previously verified identity while the camera
+                    # still recognizes it. Appearance renews the short grace
+                    # window without supplying a metric position.
+                    det = m["det"]
+                    recent_scan = tr.lidar_verified_t is not None and now - tr.lidar_verified_t <= 1.0
+                    recent_appearance = (tr.appearance_verified_t is not None
+                                         and now - tr.appearance_verified_t <= 0.45)
+                    continuous_appearance = (det.get("appearance_consistent") and tr.camera_seen_t is not None
+                                             and now - tr.camera_seen_t <= 0.7)
+                    if (tr.visual_id is not None
+                            and tr.visual_id == det.get("image_id")
+                            and tr.lidar_verified_t is not None
+                            and (recent_scan or recent_appearance or continuous_appearance)):
+                        costs[i, j] = -0.5
+                    continue
+                if require_camera and m["source"] == "lidar" and (
+                        tr.camera_seen_t is None or now - tr.camera_seen_t > 0.45):
+                    if (cam is None or tr.camera_seen_t is None or now - tr.camera_seen_t > 2.0
+                            or cam.in_view(tr.x[0], tr.x[1]) or cam.in_view(*m["xy"])):
+                        continue
                 e = np.asarray(m["xy"]) - tr.x[:2]
                 if m["source"] == "camera":  # image-only range is poor: weigh the error across the ray more
                     r = np.asarray(m["xy"]) / max(np.linalg.norm(m["xy"]), 1e-3)
@@ -641,19 +670,71 @@ class Tracker:
                 cov = S + np.eye(2) * m["sigma"] ** 2
                 maha = float(e @ np.linalg.solve(cov, e)) if m["source"] != "camera" else (d / 0.5) ** 2
                 max_d = 1.2
+                det = m.get("det", {})
+                visual_id = det.get("image_id")
+                if visual_id is not None and tr.visual_id is not None:
+                    if visual_id != tr.visual_id:
+                        # A proposal/source change can reset the image tracker.
+                        # Recover by metric + box evidence only if the old image
+                        # identity is absent; never steal a simultaneously seen ID.
+                        if (tr.visual_id in visible_image_ids or tr.image_box_t is None
+                                or (tr.appearance_tracked and det.get("appearance_tracked"))):
+                            continue
+                        age = now-tr.image_box_t
+                        predicted = np.asarray(tr.image_box) + tr.image_velocity * min(max(age, 0), .5)
+                        if age > .8 or _box_iou(predicted, det["box"]) < .3:
+                            continue
+                    elif tr.image_box_t is not None and now-tr.image_box_t <= 1.5:
+                        # Image identity is independent of unreliable monocular
+                        # range. Use it to retain the ID across depth-cue jumps.
+                        costs[i, j] = -1.0
+                        continue
                 if d < max_d and maha < 20.0:  # 4-5 sigma
-                    pairs.append((maha, i, j))
+                    costs[i, j] = maha
+                    det = m.get("det")
+                    if det and det.get("crowd_detection") and tr.image_box is not None:
+                        dt_image = min(max(now - tr.image_box_t, 0.0), 0.5)
+                        predicted_box = np.asarray(tr.image_box) + tr.image_velocity * dt_image
+                        iou = _box_iou(predicted_box, det["box"])
+                        # Image continuity disambiguates people sharing a LiDAR
+                        # cluster. Weak detections require recent overlap.
+                        costs[i, j] += 4.0 * (1.0 - iou)
+                        if det.get("low_confidence") and (
+                                iou < 0.1 or now - tr.image_box_t > 0.8):
+                            costs[i, j] = np.inf
         used_t, used_m = set(), set()
-        for d, i, j in sorted(pairs):
-            if i in used_t or j in used_m:
+        # ByteTrack-style two-stage association: weak detections can recover
+        # unmatched established tracks, but cannot steal a strong match or spawn
+        # a new person. No ByteTrack detector weights or ReID model are loaded.
+        for weak in (False, True):
+            ti = [i for i, tr in enumerate(self.tracks) if i not in used_t and
+                  (not weak or tr.confirmed)]
+            mj = [j for j, m in enumerate(meas) if j not in used_m and
+                  bool(m.get("det", {}).get("low_confidence", False)) == weak]
+            if not ti or not mj:
                 continue
-            used_t.add(i)
-            used_m.add(j)
-            self._apply(self.tracks[i], meas[j], now)
+            sub = costs[np.ix_(ti, mj)]
+            rows, cols = linear_sum_assignment(np.where(np.isfinite(sub), sub, 1e6))
+            for a, b in zip(rows, cols):
+                i, j = ti[a], mj[b]
+                if np.isfinite(costs[i, j]):
+                    used_t.add(i)
+                    used_m.add(j)
+                    tr, m = self.tracks[i], meas[j]
+                    if m.get("visual_only"):
+                        tr.t_seen = max(tr.t_seen, now)
+                        tr.source = "camera"
+                    self._apply(tr, m, now, new=m.get("visual_only", False))
         for j, m in enumerate(meas):
             if j in used_m:
                 continue
-            if m["source"] == "camera" and lidar_active:
+            if m.get("visual_only"):
+                continue
+            if require_camera and m["source"] == "lidar":
+                continue
+            if m.get("det", {}).get("low_confidence"):
+                continue
+            if m["source"] == "camera" and lidar_active and not m.get("det", {}).get("crowd_detection"):
                 # the lidar would see a real person: an image-only position (rough range) must not start a second
                 # track; give its facing etc. to the track in the same direction, if any
                 b = math.atan2(m["xy"][1], m["xy"][0])
@@ -669,6 +750,12 @@ class Tracker:
         for tr in self.tracks:
             if cam is not None:
                 tr.in_view = cam.in_view(tr.x[0], tr.x[1])
+        self.expire(now, lidar_active)
+        for tr in self.tracks:
+            self._events(tr, now)
+
+    def expire(self, now, lidar_active=False):
+        """Expire tracks without inventing a measurement during sensor outages."""
         keep = []
         for tr in self.tracks:
             timeout = (1.5 if tr.hits > 3 else 0.8) if not lidar_active else (2.0 if tr.hits > 3 else 0.8)
@@ -679,8 +766,6 @@ class Tracker:
                 continue
             keep.append(tr)
         self.tracks = keep
-        for tr in self.tracks:
-            self._events(tr, now)
 
     def _apply(self, tr, m, now, new=False):
         if not new:
@@ -691,16 +776,44 @@ class Tracker:
         tr.gap = m.get("gap", tr.gap if m["source"] == "camera" else None)
         det = m.get("det")
         if det is not None:
+            if m["source"] == "lidar+camera":
+                tr.lidar_verified_t = now
             det["track"] = tr.id
+            if det.get("image_id") is not None:
+                if det["image_id"] != tr.visual_id:
+                    tr.appearance_verified_t = None
+                tr.visual_id = det["image_id"]
+                tr.appearance_tracked = det.get("appearance_tracked", False)
+                if tr.lidar_verified_t is not None and det.get("appearance_consistent"):
+                    tr.appearance_verified_t = now
+            if "box" in det:
+                box = np.asarray(det["box"], float)
+                if tr.image_box is not None and tr.image_box_t is not None:
+                    dt_image = now - tr.image_box_t
+                    if 0.01 <= dt_image <= 0.8:
+                        velocity = (box - tr.image_box) / dt_image
+                        tr.image_velocity = 0.5 * tr.image_velocity + 0.5 * velocity
+                    elif dt_image > 0.8:
+                        tr.image_velocity = np.zeros(4)
+                tr.image_box, tr.image_box_t = box.tolist(), now
             tr.camera_seen_t = now
             tr.camera_ever = True
+            if det.get("low_confidence"):
+                return  # retain position/ID without overwriting face/gesture evidence
             tr.head_yaw, tr.body_yaw, tr.face_score = det["head_yaw_deg"], det["body_yaw_deg"], det["face_score"]
+            tr.orientation_unknown = det["facing"] is None
             if det["facing"]:
                 tr.facing_t = now
+                if tr.facing_since is None:
+                    tr.facing_since = now
+            else:
+                tr.facing_since = None
             if det.get("mouth_openness") is not None:
                 dist_m = float(np.hypot(tr.x[0], tr.x[1]))
                 tr.update_mouth(det["mouth_openness"], dist_m, det["facing"], now)
-            if det.get("px") is not None and det.get("vis") is not None:
+            if (det.get("px") is not None and det.get("vis") is not None
+                    and not det.get("pose_overlay_only")):
+                tr.pose_seen_t = now
                 tr.update_gesture(det["px"], det["vis"], det.get("world_lms"), now)
 
     def _events(self, tr, now):
@@ -713,10 +826,12 @@ class Tracker:
         r = s["distance_m"]
         if not tr.near and r < NEAR_M:
             tr.near, tr.near_t, tr.dwell_sent = True, now, False
+            tr.engaged = tr.engaged_sent = False
             s = tr.summary(now)
             self.events.emit("person_near", id=tr.id, person=s)
         elif tr.near and r > NEAR_EXIT_M:
             tr.near, tr.near_t, tr.still_t = False, None, None
+            tr.engaged = tr.engaged_sent = False
             self.events.emit("person_far", id=tr.id, person=tr.summary(now))
         if tr.near:
             if s["speed_mps"] < STILL_MPS:
@@ -727,6 +842,20 @@ class Tracker:
                 tr.dwell_sent = True
                 self.events.emit("person_dwell", id=tr.id, person=tr.summary(now))
         f = s["facing"]
+        if f is None:
+            # A later reacquisition must earn the continuous-facing interval
+            # again instead of inheriting time from a stale camera observation.
+            tr.facing_since = None
+        facing_long_enough = (f is True and tr.facing_since is not None and
+                              now - tr.facing_since >= FACING_ENGAGE_S)
+        interaction_motion = s["radial_mps"] < -APPROACH_MPS or (
+            tr.still_t is not None and now - tr.still_t >= DWELL_S)
+        qualifies = bool(tr.near and facing_long_enough and interaction_motion)
+        if qualifies:
+            tr.engaged = True  # latch for this near-zone visit
+        if qualifies and not tr.engaged_sent:
+            tr.engaged_sent = True
+            self.events.emit("person_engaged", id=tr.id, person=tr.summary(now))
         if f and r < ENGAGE_M and not tr.facing_sent:
             tr.facing_sent = True
             self.events.emit("person_facing", id=tr.id, person=s)
@@ -747,10 +876,7 @@ class Tracker:
             if g == "wave":
                 self.events.emit("person_wave", id=tr.id, person=s)
             elif g == "point":
-                self.events.emit("person_point", id=tr.id, pointing_arm=s.get("pointing_arm"),
-                                 pointing_vector=s.get("pointing_vector"),
-                                 pointing_yaw_deg=s.get("pointing_yaw_deg"),
-                                 pointing_pitch_deg=s.get("pointing_pitch_deg"), person=s)
+                self.events.emit("person_point", id=tr.id, pointing_arm=s["pointing_arm"], person=s)
             elif prev in ("wave", "point"):
                 self.events.emit("person_gesture_stopped", id=tr.id, person=s)
 

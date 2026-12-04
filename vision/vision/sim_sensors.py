@@ -27,7 +27,8 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
-os.environ.setdefault("MUJOCO_GL", "egl")
+if os.name != "nt":
+    os.environ.setdefault("MUJOCO_GL", "egl")
 import mujoco  # noqa: E402
 import numpy as np  # noqa: E402
 from PIL import Image  # noqa: E402
@@ -122,7 +123,7 @@ class SensorSim:
         for g in spec.body("head_link").geoms:  # the lidar sits inside the head shell: not seen by the raycast
             g.group = 5
         if args.shop:
-            shop = json.loads(open(args.shop).read())
+            shop = json.loads(open(args.shop, encoding="utf-8").read())
             for b in shop_booths_robot_frame(shop):
                 body = spec.worldbody.add_body(name=f"booth_{b['id']}", pos=[b["cx"], b["cy"], 0.5],
                                                quat=[math.cos(b["yaw"] / 2), 0, 0, math.sin(b["yaw"] / 2)])
@@ -155,6 +156,7 @@ class SensorSim:
         self.q_override = None
         self.q_server, self.q_used = None, None
         self.jpg = None
+        self.render_qpos = None
         self.truth = []
         self.udp = __import__("socket").socket(2, 2)  # AF_INET, SOCK_DGRAM
         self.lidar_addr = ("127.0.0.1", args.lidar_port)
@@ -163,6 +165,8 @@ class SensorSim:
         if args.joints_url:
             threading.Thread(target=self._joints, daemon=True).start()
         threading.Thread(target=self._loop, name="sensors", daemon=True).start()
+        if args.port:
+            threading.Thread(target=self._render_loop, name="camera-render", daemon=True).start()
 
     def set_scenario(self, body):
         people = body.get("people")
@@ -233,25 +237,43 @@ class SensorSim:
             self.udp.sendto(pack_points(pts[i:i + 96], i // 96, self.frame_cnt, ts), self.lidar_addr)
 
     def _loop(self):
-        w, h = self.args.size
-        renderer = mujoco.Renderer(self.m, h, w) if self.args.port else None
         tick, t_next = 0, time.time()
         while True:
             t = time.time() - self.t0
             self._pose(t)
+            with self.lock:
+                self.render_qpos = self.d.qpos.copy()
             if tick % 3 == 0 and self.args.lidar_port:
                 self._lidar(self.args.lidar_rays)
-            if renderer is not None and tick % 2 == 0:
-                renderer.update_scene(self.d, camera="vision_cam")
-                img = renderer.render()
-                buf = io.BytesIO()
-                Image.fromarray(img).save(buf, "JPEG", quality=85)
-                self.jpg = buf.getvalue()
             tick += 1
             t_next += 1 / 30
             time.sleep(max(0.0, t_next - time.time()))
             if time.time() - t_next > 0.5:
                 t_next = time.time()
+
+    def _render_loop(self):
+        # Rendering can take >200 ms under detector GPU load. Give it its own
+        # MjData and GL context so LiDAR/ground truth retain their sensor cadence.
+        # The model is read-only; only qpos snapshots cross the thread boundary.
+        w, h = self.args.size
+        data = mujoco.MjData(self.m)
+        with mujoco.Renderer(self.m, h, w) as renderer:
+            while True:
+                start = time.monotonic()
+                with self.lock:
+                    qpos = self.render_qpos
+                if qpos is None:
+                    time.sleep(.005)
+                    continue
+                data.qpos[:] = qpos
+                mujoco.mj_kinematics(self.m, data)
+                mujoco.mj_camlight(self.m, data)
+                renderer.update_scene(data, camera="vision_cam")
+                img = renderer.render()
+                buf = io.BytesIO()
+                Image.fromarray(img).save(buf, "JPEG", quality=85)
+                self.jpg = buf.getvalue()
+                time.sleep(max(0, 1/15 - (time.monotonic()-start)))
 
 
 def serve(sim, port):

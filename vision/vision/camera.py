@@ -4,6 +4,7 @@
     http://HOST:PORT/color.jpg                JPEG snapshots (exp04 camera_streamer.py on PC2, the exp05 sensor sim)
     unitree:http://192.168.123.164:8000/capture   Unitree's camera server on PC2 ({"image_base64": JPEG})
     file:VIDEO.mp4                            a recorded video, played at its own frame rate (loops)
+    image:PHOTO.jpg                           a static local BGR image for repeatable runtime checks
 """
 
 import base64
@@ -42,6 +43,15 @@ class Camera:
             self._run_cv(int(rest), live=True)
         elif kind == "file":
             self._run_cv(rest, live=False)
+        elif kind == "image":
+            img = cv2.imread(rest)
+            if img is None:
+                self.error = f"cannot read image {rest}"
+                return
+            period = 1.0 / (self.max_fps if self.max_fps and self.max_fps > 0 else 15)
+            while True:
+                self._set(img)
+                time.sleep(period)
         elif kind in ("http", "https"):
             self._run_http(self.spec, unitree=False)
         elif kind == "unitree":
@@ -77,8 +87,8 @@ class Camera:
                 ok, img = cap.read()
                 if not ok:
                     break  # end of the file: loop; camera lost: reopen
-                if img.shape[1] != 640 or img.shape[0] != 480:
-                    img = cv2.resize(img, (640, 480))
+                # Retain the actual negotiated aspect ratio. CameraModel adapts
+                # to frame size; stretching corrupts bearings and pose geometry.
                 self._set(img)
                 state = self._tick_fps(state)
                 if live:

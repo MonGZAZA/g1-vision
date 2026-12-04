@@ -6,6 +6,7 @@ arbitrary camera framerates.
 """
 
 import math
+from functools import cache
 from pathlib import Path
 
 import numpy as np
@@ -222,7 +223,9 @@ class PointingDirRegressor:
         return v / n if n > 1e-5 else np.array([-1.0, 0.0, 0.0], dtype=np.float64)
 
 
-_DIR_REGRESSOR = PointingDirRegressor()
+@cache
+def _pointing_regressor():
+    return PointingDirRegressor()
 
 
 def estimate_pointing_vector_3d(sh_2d, elb_2d, wr_2d, sh_w: float, world_lms=None,
@@ -246,10 +249,11 @@ def estimate_pointing_vector_3d(sh_2d, elb_2d, wr_2d, sh_w: float, world_lms=Non
             v_rob /= (np.linalg.norm(v_rob) + 1e-6)
             return v_rob, u2d
 
-    if _DIR_REGRESSOR.loaded and sh_other_2d is not None and hip_2d is not None:
-        feats = extract_pointing_dir_features(sh_2d, sh_other_2d, elb_2d, wr_2d, hip_2d, torso_h)
-        v_rob = _DIR_REGRESSOR.predict(feats)
-        return v_rob, u2d
+    if sh_other_2d is not None and hip_2d is not None:
+        regressor = _pointing_regressor()
+        if regressor.loaded:
+            feats = extract_pointing_dir_features(sh_2d, sh_other_2d, elb_2d, wr_2d, hip_2d, torso_h)
+            return regressor.predict(feats), u2d
 
     expected_fa = max(0.65 * sh_w, 12.0)
     cos_depth = min(1.0, n2d / expected_fa)

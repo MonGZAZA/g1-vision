@@ -1,23 +1,26 @@
 # Model Cards, Citations & Commercial Licensing
 
-All newly trained models, datasets, and inference backends added to **G1 Vision** are selected to be **commercially permissive** (`BSD-3-Clause`, `Apache-2.0`, `MIT`, or `CC BY 4.0`).
+Commercial profile update (2026-12-03): vision defaults to `--commercial`. Only MediaPipe and the checksum-pinned official RF-DETR Small backend are selectable in this profile. Legacy R-CNN weights require `--no-commercial` and remain research-only pending artifact review. Age/gender now uses checksum-pinned Intel Open Model Zoo weights, replacing both demographic ONNX conversions. Code, checkpoint and training-data terms must be checked separately. See [crowded perception research](research/crowded_service_robot_commercial.md) for earlier evidence.
 
 ---
 
 ## 1. Models Used in G1 Vision
 
+New selectable backend: **RF-DETR Small**, `rfdetr==1.12.1`, code and publisher checkpoint Apache-2.0. See [artifact provenance and run instructions](vision/RFDETR.md). Pose, face, gestures, talking, age/gender and LiDAR features remain available.
+
 | Component | Model / Artifact | Origin / Reference | License | Commercial Use |
 | :--- | :--- | :--- | :--- | :--- |
-| **Crowded Human & Pose Detector** | **Keypoint R-CNN (`ResNet50-FPN`) + `crowd_keypointrcnn_heads.pt`** | PyTorch / TorchVision (`torchvision.models.detection.keypointrcnn_resnet50_fpn`), fine-tuned on COCO 2017 crowded subset ($\ge 3$ people/frame) | **BSD-3-Clause** | **Yes** |
+| **Crowded Human & Pose Detector** | **Keypoint R-CNN (`ResNet50-FPN`) + `crowd_keypointrcnn_heads.pt`** | TorchVision code plus pretrained backbone and local fine-tuning | BSD-3-Clause code; exact weight/data terms need review | Pending artifact review |
 | **Temporal Gesture Classifier** | **GestureNet (`gesture_mlp.npz`)** | Custom 3-layer MLP trained from scratch on 36,000 3D$\rightarrow$2D kinematic upper-body sequences (`still`, `point`, `wave`) | **MIT** | **Yes** |
 | **3D Pointing Direction Regressor** | **PointingDirNet (`pointing_dir_mlp.npz`)** | Custom 3-layer MLP trained from scratch on 30,000 3D$\rightarrow$2D pointing poses (cosine-similarity loss, $6.79^\circ$ median 3D error) | **MIT** | **Yes** |
 | **Fallback Pose Detector** | **MediaPipe Pose Landmarker (`lite` / `full` / `heavy`)** | Google AI Edge / MediaPipe Tasks | **Apache-2.0** | **Yes** |
 | **Face Detector & Head Yaw** | **YuNet (`face_detection_yunet_2023mar.onnx`)** | OpenCV Zoo (`opencv_zoo/models/face_detection_yunet`) | **MIT** | **Yes** |
 | **Talking / Lip Blendshapes** | **MediaPipe Face Landmarker (`face_landmarker.task`)** | Google AI Edge / MediaPipe Tasks | **Apache-2.0** | **Yes** |
-| **Gender & Age (Commercial Safe)** | **FairFace (`fairface.onnx`)** | Karkkainen & Joo, *WACV 2021* | **CC BY 4.0** | **Yes** (with attribution) |
-| **Fine-Grained Age (Optional)** | **MiVOLO v2 (`mivolo_v2_age.onnx`)** | Layer6 / WildChlamydia (`MiVOLO`), pre-bundled in student pack (gitignored; $>100$ MB) | *Check upstream* | *Disabled/omitted automatically if file removed* |
+| **Active Gender & Age** | **Intel `age-gender-recognition-retail-0013` FP32 IR** | [Publisher asset manifest, hashes and license](https://github.com/openvinotoolkit/open_model_zoo/blob/master/models/intel/age-gender-recognition-retail-0013/model.yml) | **Apache-2.0** | **Yes**, retain supplied LICENSE.txt; published age validation 18–75 |
+| **Legacy Gender & Age — not loaded** | **FairFace (`fairface.onnx`)** | Local converted artifact without a conversion manifest | Exact artifact provenance unverified | Exclude from commercial distribution |
+| **Legacy Age — not loaded** | **MiVOLO v2 (`mivolo_v2_age.onnx`)** | [Publisher model card](https://huggingface.co/iitolstykh/mivolo_v2) | **CC-BY-NC-4.0 weights** | **No** under these public terms; exclude from commercial distribution |
 
-> **Commercial Deployment Note**: `vision/vision/age_gender.py` automatically falls back cleanly if `mivolo_v2_age.onnx` is not present. To guarantee 100% commercially permissive deployment, simply omit `mivolo_v2_age.onnx` and rely on FairFace (`CC BY 4.0`), Keypoint R-CNN (`BSD-3-Clause`), GestureNet (`MIT`), YuNet (`MIT`), and MediaPipe Face Landmarker (`Apache-2.0`).
+> **Commercial deployment**: use the default profile, run `vision/tools/setup_commercial_age.py`, and distribute only the active model assets and their notices. Do not ship legacy `mivolo_v2_age.onnx`, `fairface.onnx`, `crowd_keypointrcnn_heads.pt`, training images or research caches with the commercial application. These local originals remain on disk for recovery but are not used by the commercial profile. Include the installed dependencies' licenses/notices and MediaPipe, YuNet and RF-DETR notices when redistributing. This review covers the vision selection, not unrelated AI models elsewhere in this repository.
 
 ---
 
@@ -25,7 +28,7 @@ All newly trained models, datasets, and inference backends added to **G1 Vision*
 
 | Dataset | Usage | Origin / Reference | License | Commercial Use |
 | :--- | :--- | :--- | :--- | :--- |
-| **COCO 2017 (`val2017` Crowded Subset)** | Fine-tuning Keypoint R-CNN on crowded multi-person frames ($\ge 3$ people/image; 2,816 train / 618 held-out crowded val images) with occlusion & lighting augmentations | Lin et al., *Microsoft COCO: Common Objects in Context*, ECCV 2014 (`cocodataset.org`) | **CC BY 4.0** | **Yes** (with attribution) |
+| **COCO 2017 crowded subset** | Local Keypoint R-CNN fine-tuning; dataset counts require reconciliation with training logs | Lin et al., ECCV 2014 (`cocodataset.org`) | Review annotations and individual source-image terms separately | Pending data/provenance review |
 | **Synthetic 3D$\rightarrow$2D Kinematic Gesture Dataset** | Training & validating `GestureNet` (36,000 train / 6,000 val sequences across 0.9–4.5 m, $\pm 50^\circ$ yaw, foreshortened pointing, arm transitions, and hard negatives) | Generated by `vision/training/train_gesture.py` | **MIT** | **Yes** |
 
 ---
@@ -55,7 +58,7 @@ All newly trained models, datasets, and inference backends added to **G1 Vision*
   organization={Springer}
 }
 ```
-* **License**: Creative Commons Attribution 4.0 International (**CC BY 4.0**).
+* **License review**: a single dataset-level label must not be treated as clearance of all source images. Verify the selected assets and preserve their license metadata.
 
 ### MediaPipe (BlazePose & Face Landmarker)
 ```bibtex
@@ -92,4 +95,4 @@ All newly trained models, datasets, and inference backends added to **G1 Vision*
   year={2021}
 }
 ```
-* **License**: **CC BY 4.0**.
+* **Dataset license**: **CC BY 4.0**. This does not establish the provenance of the local ONNX conversion; that artifact is not selected by the commercial profile.
